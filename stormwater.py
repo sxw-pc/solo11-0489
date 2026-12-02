@@ -125,6 +125,26 @@ class FacilityLedger:
         return self._append(Event("inflow", at, pond, liters, stored, overflow))
 
     @_locked
+    def dispatch_at_risk(self, pond: str, added_liters: int, *, at: int,
+                         pending_liters: int | None = None) -> tuple[str, ...]:
+        """Reasons a currently valid discharge would be blocked if this pond loses
+        its sample. Used to advise on a return that would invalidate the sample."""
+        _integer(added_liters, "added_liters", 1)
+        self._check_time(at)
+        pool = self._ponds[pond]
+        sample = pool.sample
+        if sample is None or not sample.passed or at - sample.at > self._sample_max_age:
+            return ()
+        if pending_liters is None:
+            pending_liters = pool.volume
+        if pending_liters <= 0:
+            return ()
+        reasons = ["sample_required"]
+        if pending_liters > self.period_totals(at).remaining:
+            reasons.append("discharge_limit_exceeded")
+        return tuple(reasons)
+
+    @_locked
     def transfer(self, source: str, destination: str, liters: int, *, at: int) -> Event:
         self._check_time(at)
         _integer(liters, "liters", 1)
@@ -193,6 +213,51 @@ class FacilityLedger:
         return self._append(Event("treatment_withdrawal", at, pond, liters))
 
     @_locked
+    def receive_from_isolation(self, pond: str, liters: int, *, at: int) -> Event:
+        """Move isolated work-in-process water back into a pond, all or nothing.
+
+        The receiving pond's prior sample cannot vouch for this water, so the sample
+        is invalidated exactly as for an external inflow or an inter-pond transfer.
+        This is an internal move: it neither uses discharge quota nor counts overflow.
+        """
+        self._check_time(at)
+        _integer(liters, "liters", 1)
+        pool = self._ponds[pond]
+        if liters > pool.capacity - pool.volume:
+            raise RequestRejected("insufficient_capacity")
+        pool.volume += liters
+        pool.sample = None
+        return self._append(Event("isolation_return", at, pond, liters, stored=liters,
+                                  destination=pond))
+
+    @_locked
+    def pond_levels(self) -> dict[str, dict[str, int]]:
+        """A read-only view of capacity and current volume for every pond."""
+        return {name: {"capacity": pool.capacity, "volume": pool.volume}
+                for name, pool in self._ponds.items()}
+
+    @_locked
+    def discharge_reasons(self, pond: str, liters: int, *, at: int) -> tuple[str, ...]:
+        """The reasons a discharge would be refused, without changing any state."""
+        _integer(liters, "liters", 1)
+        self._check_time(at)
+        pool = self._ponds[pond]
+        totals = self.period_totals(at)
+        reasons = []
+        if pool.sample is None:
+            reasons.append("sample_required")
+        else:
+            if at - pool.sample.at > self._sample_max_age:
+                reasons.append("sample_expired")
+            if not pool.sample.passed:
+                reasons.append("sample_failed")
+        if liters > pool.volume:
+            reasons.append("insufficient_volume")
+        if liters > totals.remaining:
+            reasons.append("discharge_limit_exceeded")
+        return tuple(reasons)
+
+    @_locked
     def water_totals(self) -> dict[str, int]:
         """A coherent raw-water accounting snapshot, including outfalls and overflow."""
         return {
@@ -202,4 +267,6 @@ class FacilityLedger:
             "overflow": sum(e.overflow for e in self._history),
             "treatment_withdrawal": sum(e.liters for e in self._history
                                         if e.kind == "treatment_withdrawal"),
+            "isolation_return": sum(e.liters for e in self._history
+                                    if e.kind == "isolation_return"),
         }

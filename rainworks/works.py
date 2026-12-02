@@ -5,6 +5,7 @@ from functools import wraps
 from inspect import signature
 from threading import RLock
 
+from stormwater import RequestRejected
 from .assets import AssetBook
 from .errors import OperationRejected, moment, positive
 from .quality import QualityBook
@@ -101,6 +102,55 @@ class StormwaterWorks:
         return self._assets.isolate(train_id, reason)
 
     @action
+    def transfer_isolated_water(self, transfer_id, job_id, liters, *, destination_train=None,
+                                destination_job=None, destination_pond=None, at):
+        """Confirm one whole-litre handover of isolated work-in-process water.
+
+        Every check is taken against the two field states at submission time: the
+        source order's untouched remainder, the receiving train's readiness and
+        spare filter life, or the receiving pond's free capacity. Only once all of
+        them pass is the ledger, equipment book and work-order history changed,
+        together.
+        """
+        if (destination_train is None) == (destination_pond is None):
+            raise OperationRejected("exactly_one_destination_required")
+        if destination_train is not None and destination_job is None:
+            raise OperationRejected("destination_job_required")
+        if destination_train is None and destination_job is not None:
+            raise OperationRejected("destination_job_without_train")
+        if transfer_id in self._treatment.transfers:
+            raise OperationRejected("transfer_exists")
+        source = self._treatment.check_transfer(transfer_id, job_id, liters)
+        if source.source_kind != "pond":
+            raise OperationRejected("transfer_source_not_pond")
+        if self._assets.get(source.train_id).isolation is None:
+            raise OperationRejected("source_train_not_isolated")
+
+        if destination_train is not None:
+            if destination_train == source.train_id:
+                raise OperationRejected("destination_train_is_source")
+            self._treatment.check_new(destination_job)
+            self._assets.check_start(destination_train, liters)
+            # Validate everything else, then sign the new job onto the spare train.
+            self._assets.start(destination_train, destination_job, liters)
+            self._treatment.begin(destination_job, destination_train, "transfer",
+                                  job_id, liters, at)
+            transfer = self._treatment.apply_transfer(
+                transfer_id, source, liters, at, destination_job=destination_job)
+        else:
+            # The ledger performs its own capacity check and write under one lock,
+            # so a direct inflow cannot slip between them and overfill the pond.
+            try:
+                self._ledger.receive_from_isolation(destination_pond, liters, at=at)
+            except RequestRejected as rejection:
+                raise OperationRejected(*rejection.reasons) from None
+            transfer = self._treatment.apply_transfer(
+                transfer_id, source, liters, at, destination_pond=destination_pond)
+        if self._treatment.orders[job_id].status == "transferred":
+            self._assets.transferred_away(source.train_id, job_id)
+        return transfer
+
+    @action
     def service_train(self, train_id, reference, *, at):
         return self._assets.service(train_id, reference)
 
@@ -176,6 +226,93 @@ class StormwaterWorks:
         with self._lock:
             return self._treatment.orders[job_id]
 
+    def transfers_for(self, job_id):
+        """The confirmed handovers recorded against one source work order."""
+        with self._lock:
+            return self._treatment.transfers_for(job_id)
+
+    def transfer(self, transfer_id):
+        with self._lock:
+            return self._treatment.transfers[transfer_id]
+
+    def disposal_advice(self, *, at):
+        """Rank the permitted ways to clear currently isolated trains for service.
+
+        This is a recommendation only. It reads the live ledger and equipment book,
+        never moves water, and the operator still chooses and confirms each handover.
+
+        The default preference is to keep the water in processing: a ready spare
+        train is offered first, and any litres beyond its current batch are held for
+        that train's next batch after completion. Returning water to a pond comes
+        after that because it invalidates the pond's sample; a pond option that
+        would block a pending discharge is ranked last and flagged. The plan states
+        the tradeoff, not a second policy: both routes stay executable.
+        """
+        moment(at)
+        with self._lock:
+            ponds = self._ledger.pond_levels()
+            advice = []
+            for order in self._treatment.orders.values():
+                if order.status != "running" or order.source_kind != "pond":
+                    continue
+                train = self._assets.get(order.train_id)
+                if train.isolation is None:
+                    continue
+                options = []
+                for spare in self._assets.snapshot():
+                    if spare.id == train.id or spare.active_job is not None \
+                            or spare.isolation is not None:
+                        continue
+                    liters = min(order.remaining_liters, spare.batch_capacity,
+                                 spare.filter_capacity - spare.used_liters)
+                    if liters <= 0:
+                        continue
+                    options.append({
+                        "kind": "train", "train_id": spare.id, "liters": liters,
+                        "blocks_pending_discharge": False,
+                        "effect": "new work order continues processing; filter life "
+                                  "is charged by the litres actually received",
+                    })
+                for pond_id, pond in ponds.items():
+                    liters = min(order.remaining_liters, pond["capacity"] - pond["volume"])
+                    if liters <= 0:
+                        continue
+                    risk = bool(self._ledger.dispatch_at_risk(pond_id, liters, at=at))
+                    options.append({
+                        "kind": "pond", "pond_id": pond_id, "liters": liters,
+                        "blocks_pending_discharge": risk,
+                        "effect": "pond storage rises and its valid sample is invalidated",
+                    })
+                options.sort(key=lambda d: (
+                    d["kind"] != "train", d["blocks_pending_discharge"],
+                    -d["liters"], d.get("train_id") or d.get("pond_id")))
+
+                recommended = options[0] if options else None
+                deferred = None
+                if recommended and recommended["kind"] == "train":
+                    remainder = order.remaining_liters - recommended["liters"]
+                    spare = self._assets.get(recommended["train_id"])
+                    residual_filter = (spare.filter_capacity - spare.used_liters
+                                       - recommended["liters"])
+                    if remainder > 0 and residual_filter >= remainder:
+                        deferred = {
+                            "kind": "train", "train_id": spare.id, "liters": remainder,
+                            "when": "after the current batch completes",
+                            "effect": "same train continues with its remaining filter life",
+                        }
+                advice.append({
+                    "job_id": order.id, "train_id": train.id,
+                    "remaining_liters": order.remaining_liters,
+                    "destinations": tuple(options),
+                    "recommended": recommended,
+                    "deferred": deferred,
+                    "tradeoff": ("default keeps the water in processing and preserves the "
+                                 "receiving pond's sample for any pending discharge; the "
+                                 "source train stays unavailable for service until the "
+                                 "deferred handover clears it"),
+                })
+            return tuple(advice)
+
     def product(self, batch_id, *, at):
         moment(at)
         with self._lock:
@@ -222,6 +359,9 @@ class StormwaterWorks:
             shipped = sum(s.liters for s in self._reuse.shipments.values())
             totals = {
                 "inflow": total_inflow,
+                "external_inflow": raw["inflow"],
+                # Informational only: these litres are already inside the facility.
+                "isolation_return": raw["isolation_return"],
                 "raw_storage": raw["raw_storage"],
                 "product_storage": sum(b.liters for b in self._treatment.batches.values()) - shipped,
                 "customer_custody": sum(s.custody for s in self._reuse.shipments.values()),
@@ -231,6 +371,8 @@ class StormwaterWorks:
                 "overflow": raw["overflow"],
                 **self._treatment.totals(),
             }
-            totals["accounted"] = sum(value for key, value in totals.items() if key != "inflow")
+            totals["accounted"] = sum(value for key, value in totals.items()
+                                      if key not in {"inflow", "external_inflow",
+                                                     "isolation_return"})
             totals["difference"] = total_inflow - totals["accounted"]
             return totals

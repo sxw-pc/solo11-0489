@@ -32,6 +32,9 @@ class AssetBook:
     def get(self, train_id):
         return self._trains[train_id]
 
+    def snapshot(self):
+        return tuple(self._trains.values())
+
     def check_start(self, train_id, liters):
         train = self.get(train_id)
         reasons = []
@@ -60,6 +63,18 @@ class AssetBook:
         if train.isolation is not None and not aborted:
             raise OperationRejected("train_isolated")
         self._trains[train_id] = replace(train, active_job=None)
+
+    def transferred_away(self, train_id, job_id):
+        """Clear a fully emptied source order from its train.
+
+        Only its custody ends here: the train stays isolated and keeps its consumed
+        filter life until the service entry point physically repairs it.
+        """
+        train = self.get(train_id)
+        if train.active_job != job_id:
+            raise OperationRejected("job_not_on_train")
+        self._trains[train_id] = replace(train, active_job=None)
+        return self._trains[train_id]
 
     def isolate(self, train_id, reason):
         name(reason, "reason")
