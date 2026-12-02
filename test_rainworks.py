@@ -1,9 +1,34 @@
 from concurrent.futures import ThreadPoolExecutor
+import threading
 import unittest
 
-from stormwater import FacilityLedger
+from stormwater import FacilityLedger, RequestRejected
 from rainworks import StormwaterWorks, OperationRejected
 from rainworks.demo import demonstration
+
+
+class CountingLedger(FacilityLedger):
+    """Counts full-history snapshots taken through the public ``history`` entry."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.history_copies = 0
+
+    def history(self):
+        self.history_copies += 1
+        return super().history()
+
+
+class TrackingList(list):
+    """A per-batch sample index that records every traversal of its own storage."""
+
+    def __init__(self):
+        super().__init__()
+        self.traversals = 0
+
+    def __iter__(self):
+        self.traversals += 1
+        return super().__iter__()
 
 
 class RainworksTests(unittest.TestCase):
@@ -204,6 +229,232 @@ class RainworksTests(unittest.TestCase):
         self.assertEqual(result["balance"]["overflow"], 20)
         self.assertEqual(result["balance"]["difference"], 0)
         self.assertEqual(result["recall"]["closed_at"], 10)
+
+    def test_two_real_batches_dispatch_a_without_touching_b_evidence_or_pond_history(self):
+        # Two batches of real produced water. Batch A's samples and pickup terms
+        # are fixed; only batch B keeps accumulating evidence and raw-pond events.
+        raw = CountingLedger({"north": 400, "south": 100}, period_seconds=100,
+                             discharge_limit=30, sample_max_age_seconds=20)
+        raw.inflow("north", 200, at=0)
+        works = StormwaterWorks(raw, quality_max_age_seconds=10)
+        works.register_train("A", 200, 300, at=0)
+        works.begin_treatment("job-a", "A", "north", 80, at=1)
+        works.finish_treatment("job-a", "batch-a", 70, at=2)
+        works.begin_treatment("job-b", "A", "north", 80, at=3)
+        works.finish_treatment("job-b", "batch-b", 70, at=4)
+        works.record_quality("a1", "batch-a", 2, 3, at=5)
+        # Batch B already carries real evidence of its own before A is served.
+        works.record_quality("b5", "batch-b", 1, 1, at=5)
+        works.request_water("d", "parks", "process", 60, 40, at=6)
+        works.allocate_water("al", "d", "batch-a", 60, at=7)
+        works.ship_water("sh", "al", 40, at=8)
+
+        tracked_index = works._quality._by_batch
+        for batch_id in ("batch-a", "batch-b"):
+            tracked = TrackingList()
+            tracked.extend(tracked_index[batch_id])
+            tracked_index[batch_id] = tracked
+
+        raw.history_copies = 0
+        # product lookup, allocation and shipment for A must not scan B's samples.
+        view = works.product("batch-a", at=9)
+        works.request_water("d2", "parks", "process", 10, 40, at=9)
+        works.allocate_water("al2", "d2", "batch-a", 10, at=9)
+        works.ship_water("sh2", "al2", 10, at=9)
+
+        self.assertGreater(tracked_index["batch-a"].traversals, 0)
+        # B's own index storage is never read while dispatching A.
+        self.assertEqual(tracked_index["batch-b"].traversals, 0)
+        self.assertEqual(view["latest_sample"].id, "a1")
+        # No works operation may copy or scan the full raw-pond history. The
+        # counter is read before any explicit public history snapshot below.
+        self.assertEqual(raw.history_copies, 0)
+
+        # Only afterwards does batch B keep accumulating evidence; A's dispatch
+        # path was already proven independent of B's growing storage.
+        for stamp in range(10, 20):
+            works.record_quality(f"b{stamp}", "batch-b", 1, 1, at=stamp)
+        # The raw pond history also keeps growing through the original ledger
+        # interface, yet serving A never copies or scans it.
+        raw.inflow("south", 1, at=20)
+        self.assertEqual(raw.history_copies, 0)
+        # More B evidence never makes A's dispatch read B's per-batch index.
+        self.assertEqual(tracked_index["batch-b"].traversals, 0)
+        self.assertEqual(works.product("batch-a", at=20)["latest_sample"].id, "a1")
+        # The public history query still returns the complete snapshot.
+        snapshot = raw.history()
+        self.assertEqual(len(snapshot), len(tuple(raw.history())))
+        self.assertGreaterEqual(raw.history_copies, 1)
+        self.assertEqual(len(works.history()), works.history()[-1].sequence)
+
+    def test_dispatch_reruns_evidence_and_past_sample_view_stays_read_only(self):
+        # Dedicated facility whose samples stay valid for exactly 2 seconds.
+        raw = FacilityLedger({"north": 200}, period_seconds=100,
+                            discharge_limit=30, sample_max_age_seconds=20)
+        raw.inflow("north", 200, at=0)
+        works = StormwaterWorks(raw, quality_max_age_seconds=2)
+        works.register_train("A", 100, 150, at=0)
+        works.begin_treatment("job", "A", "north", 60, at=1)
+        works.finish_treatment("job", "batch-a", 50, at=2)
+        # Process-water order, valid sample registered at second 8, validity 2s.
+        works.record_quality("old", "batch-a", 2, 3, at=8)
+        works.request_water("d", "cleaning", "process", 50, 30, at=9)
+        works.allocate_water("al", "d", "batch-a", 50, at=9)
+        # At second 10 the second-8 sample is still exactly at the age limit.
+        first = works.ship_water("sh1", "al", 20, at=10)
+        self.assertEqual(first.sample_id, "old")
+
+        # New same-second evidence: turbidity 6 fails the process limit (<=5),
+        # bacteria 5 passes (<=10). It still passes irrigation, so no hold.
+        works.record_quality("new", "batch-a", 6, 5, at=10)
+        self.assertFalse(works.product("batch-a", at=10)["held"])
+        with self.assertRaises(OperationRejected) as caught:
+            works.ship_water("sh2", "al", 20, at=10)
+        self.assertIn("quality_not_suitable", caught.exception.reasons)
+        allocation = works._reuse.allocations["al"]
+        self.assertEqual(allocation.reserved, 30)
+        self.assertEqual(works.shipment("sh1").sample_id, "old")
+
+        # The historical time parameter only rewinds the sample view.
+        past = works.product("batch-a", at=9)
+        self.assertEqual(past["latest_sample"].id, "old")
+        # Inventory and hold fields still describe the current state.
+        self.assertFalse(past["held"])
+        self.assertEqual(past["available_liters"], 0)
+        current = works.product("batch-a", at=10)
+        self.assertEqual(current["latest_sample"].id, "new")
+
+    def test_works_and_raw_ledger_share_one_non_decreasing_commit_order(self):
+        raw = self.raw
+        w = self.works
+        raw.inflow("south", 40, at=0)
+        w.begin_treatment("job", "A", "north", 60, at=1)
+        w.finish_treatment("job", "batch-a", 50, at=2)
+        w.record_quality("s1", "batch-a", 2, 3, at=3)
+        w.request_water("d", "parks", "irrigation", 30, 40, at=4)
+        w.allocate_water("al", "d", "batch-a", 30, at=5)
+        w.ship_water("sh", "al", 20, at=10)
+        south_before = raw.volume("south")
+        history_before = raw.history()
+
+        # Backfilling an earlier inflow after the second-10 shipment is rejected;
+        # neither the pond volume nor the ledger history moves.
+        with self.assertRaises(RequestRejected) as caught:
+            raw.inflow("south", 5, at=9)
+        self.assertIn("out_of_order", caught.exception.reasons)
+        self.assertEqual(raw.volume("south"), south_before)
+        self.assertEqual(raw.history(), history_before)
+
+        # A failing operation does not occupy the time watermark.
+        with self.assertRaises(RequestRejected):
+            raw.transfer("south", "north", 9999, at=20)
+        self.assertEqual(raw.last_event_at, 10)
+        # The legal second-11 inflow still lands after the failed second-20 try.
+        raw.inflow("south", 6, at=11)
+        self.assertEqual(raw.volume("south"), south_before + 6)
+        self.assertEqual(raw.last_event_at, 11)
+
+        # Same-second requests keep committing consecutively.
+        raw.inflow("south", 1, at=11)
+        w.record_consumption("sh", 5, at=11)
+        self.assertEqual(raw.last_event_at, 11)
+
+        # Internal treatment intake obeys the same cross-ledger order and keeps
+        # its original accounting: real withdrawal, no outfall quota consumed.
+        north_before = raw.volume("north")
+        w.begin_treatment("job2", "A", "north", 20, at=12)
+        self.assertEqual(raw.volume("north"), north_before - 20)
+        self.assertEqual(raw.water_totals()["treatment_withdrawal"], 80)
+        with self.assertRaises(OperationRejected):
+            w.begin_treatment("late", "A", "north", 1, at=11)
+
+    def test_overlapping_shipment_takes_exclusive_commit_right_before_qualifying(self):
+        # Fixed concurrent input:
+        #   * a fully qualified shipment requests 5 liters at second 10, then
+        #     pauses after reading its qualification evidence;
+        #   * another thread requests a raw inflow at second 20 during the pause.
+        # Chosen route (pessimistic): the shipment acquires the exclusive commit
+        # lock before checking, so the inflow waits for it to land. Both succeed
+        # and the customer gains 5 liters of custody.
+        #
+        # The alternative route -- a revocable check that only competes at commit
+        # time -- would let the second-20 inflow append first. On resuming, the
+        # second-10 shipment would fail with out_of_order against the advanced
+        # watermark, leaving the shipment order unwritten, customer custody and
+        # the allocation's reserved amount unchanged.
+        raw = self.raw
+        w = self.works
+        w.begin_treatment("job", "A", "north", 40, at=1)
+        w.finish_treatment("job", "batch-a", 30, at=2)
+        w.record_quality("s1", "batch-a", 2, 3, at=8)
+        w.request_water("d", "cleaning", "process", 20, 40, at=9)
+        w.allocate_water("al", "d", "batch-a", 20, at=9)
+
+        commit_lock = raw.commit_order.lock
+        self.assertIs(w._lock, commit_lock)
+        self.assertIs(w._order, raw.commit_order)
+
+        qualified = threading.Event()
+        release = threading.Event()
+        inflow_ready = threading.Event()
+        inflow_go = threading.Event()
+        original_check = w._quality.check
+
+        def pausing_check(batch_id, purpose, at):
+            sample = original_check(batch_id, purpose, at)
+            qualified.set()
+            # Held while the shipment owns the commit lock; released by the test.
+            # No timeout: the main thread never blocks while this is outstanding.
+            release.wait()
+            return sample
+
+        def ship():
+            w._quality.check = pausing_check
+            try:
+                return w.ship_water("sh", "al", 5, at=10)
+            finally:
+                w._quality.check = original_check
+
+        def inflow():
+            inflow_ready.set()
+            # Rendezvous: the thread does not touch the commit lock until the
+            # main thread opens this gate. Synchronization is by events, never by
+            # sleeping to guess which thread runs first.
+            inflow_go.wait()
+            return raw.inflow("south", 7, at=20)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            ship_future = executor.submit(ship)
+            # The shipment takes the exclusive commit lock before any
+            # qualification work and is now paused inside that held lock.
+            self.assertTrue(qualified.wait(5))
+            self.assertFalse(commit_lock.acquire(blocking=False))
+
+            inflow_future = executor.submit(inflow)
+            self.assertTrue(inflow_ready.wait(5))
+            # Deterministic overlap window: the shipment provably holds the
+            # commit lock while the inflow is still parked at its gate. Read
+            # state through lock-free internals here -- calling any public
+            # locking ledger method would block on the lock the shipment holds.
+            self.assertFalse(commit_lock.acquire(blocking=False))
+            self.assertEqual(raw.commit_order.watermark, 9)
+            self.assertEqual(raw._ponds["south"].volume, 0)
+
+            # Let the inflow contend. Under pessimistic ordering it blocks on the
+            # held lock; releasing the paused shipment then lets it commit first.
+            inflow_go.set()
+            release.set()
+            shipment = ship_future.result()
+            inflow_event = inflow_future.result()
+
+        self.assertEqual(shipment.liters, 5)
+        self.assertEqual(shipment.sample_id, "s1")
+        self.assertEqual(inflow_event.stored, 7)
+        self.assertEqual(raw.volume("south"), 7)
+        self.assertEqual(w.shipment("sh").custody, 5)
+        self.assertEqual(w._reuse.allocations["al"].reserved, 15)
+        self.assertEqual(raw.last_event_at, 20)
+        self.assertEqual(w.water_balance()["difference"], 0)
 
 
 if __name__ == "__main__":

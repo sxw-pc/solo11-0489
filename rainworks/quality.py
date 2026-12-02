@@ -34,6 +34,10 @@ class QualityBook:
         self.max_age = positive(max_age, "quality_max_age")
         self.analyses = {}
         self.holds = {}
+        # Per-batch index in registration order. Lookups for one batch only
+        # touch that batch's list, so evidence accumulated for other batches
+        # never enters the dispatch path.
+        self._by_batch = {}
         self._sequence = 0
 
     def record(self, sample_id, batch_id, at, turbidity, bacteria):
@@ -45,13 +49,21 @@ class QualityBook:
         self._sequence += 1
         sample = Analysis(sample_id, batch_id, at, turbidity, bacteria, self._sequence)
         self.analyses[sample_id] = sample
+        self._by_batch.setdefault(batch_id, []).append(sample)
         if not sample.permits("irrigation"):
             self.hold(batch_id, at, "analytical_failure")
         return sample
 
     def latest(self, batch_id, at):
-        candidates = [x for x in self.analyses.values() if x.batch_id == batch_id and x.at <= at]
-        return max(candidates, key=lambda sample: (sample.at, sample.sequence)) if candidates else None
+        # Only the target batch's index is read; other batches are never scanned.
+        candidate = None
+        for sample in self._by_batch.get(batch_id, ()):
+            if sample.at <= at and (
+                candidate is None
+                or (sample.at, sample.sequence) > (candidate.at, candidate.sequence)
+            ):
+                candidate = sample
+        return candidate
 
     def check(self, batch_id, purpose, at):
         if purpose not in LIMITS:

@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 from functools import wraps
 from inspect import signature
-from threading import RLock
 
 from .assets import AssetBook
 from .errors import OperationRejected, moment, positive
@@ -28,13 +27,15 @@ def action(method):
         bound = call_signature.bind(self, *args, **kwargs)
         bound.apply_defaults()
         at = moment(bound.arguments["at"])
-        with self._lock:
-            raw_history = self._ledger.history()
-            floor = max(self._last_at, raw_history[-1].at if raw_history else 0)
-            if at < floor:
+        # Pessimistic ordering: the exclusive commit lock is taken before any
+        # qualification work. Reads and the later commit share this critical
+        # section, so no later raw-pond event can land before an earlier works
+        # operation, and the watermark never needs a full history scan.
+        with self._order.lock:
+            if at < self._order.watermark:
                 raise OperationRejected("out_of_order")
             result = method(self, *args, **kwargs)
-            self._last_at = at
+            self._order.watermark = at
             self._actions.append(Action(len(self._actions)+1, method.__name__, at,
                 tuple((key, value) for key, value in bound.arguments.items()
                       if key not in {"self", "at"})))
@@ -49,17 +50,25 @@ class StormwaterWorks:
     Raw inflow, internal transfer and controlled outfall release retain the original
     FacilityLedger API. Processing is an internal movement, so it never consumes the
     controlled outfall quota or counts as a new external inflow.
+
+    The works join the raw ledger's :class:`~stormwater.CommitOrder`: both ledgers
+    share one exclusive commit lock and one time watermark, so their successful
+    writes are a single time-non-decreasing sequence even when callers use the raw
+    ledger directly. Rejected operations never advance the watermark.
     """
 
     def __init__(self, ledger, *, quality_max_age_seconds=3600):
         self._ledger = ledger
+        self._order = ledger.commit_order
         self._assets = AssetBook()
         self._treatment = TreatmentBook()
         self._quality = QualityBook(quality_max_age_seconds)
         self._reuse = ReuseBook()
-        self._last_at = 0
         self._actions = []
-        self._lock = RLock()
+
+    @property
+    def _lock(self):
+        return self._order.lock
 
     @action
     def register_train(self, train_id, batch_capacity, filter_capacity, *, at):
@@ -70,7 +79,9 @@ class StormwaterWorks:
         positive(liters, "liters")
         self._treatment.check_new(job_id)
         self._assets.check_start(train_id, liters)
-        self._ledger.withdraw_for_treatment(pond, liters, at=at)
+        # Already holding the shared commit lock; use the lock-free primitive so
+        # the withdrawal joins the same ordering without reacquiring a lock.
+        self._ledger._withdraw_for_treatment(pond, liters, at=at)
         self._assets.start(train_id, job_id, liters)
         return self._treatment.begin(job_id, train_id, "pond", pond, liters, at)
 
@@ -217,7 +228,7 @@ class StormwaterWorks:
 
     def water_balance(self):
         with self._lock:
-            raw = self._ledger.water_totals()
+            raw = self._ledger._water_totals()
             total_inflow = raw["inflow"]
             shipped = sum(s.liters for s in self._reuse.shipments.values())
             totals = {

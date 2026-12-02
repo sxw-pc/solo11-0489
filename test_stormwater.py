@@ -109,6 +109,22 @@ class FacilityLedgerTests(unittest.TestCase):
         self.assertEqual(ledger.period_totals(100).controlled, 8)
         self.assertEqual(ledger.volume("north") + ledger.volume("south"), 12)
 
+    def test_last_event_at_tracks_commits_without_touching_history(self):
+        ledger = self.ledger
+        self.assertEqual(ledger.last_event_at, -1)
+        ledger.inflow("north", 5, at=105)
+        self.assertEqual(ledger.last_event_at, 105)
+        ledger.transfer("north", "south", 2, at=105)
+        self.assertEqual(ledger.last_event_at, 105)
+        # A rejected request does not advance the watermark.
+        with self.assertRaises(RequestRejected):
+            ledger.inflow("north", 1, at=104)
+        self.assertEqual(ledger.last_event_at, 105)
+        ledger.inflow("north", 1, at=106)
+        self.assertEqual(ledger.last_event_at, 106)
+        # The full snapshot remains available through the public history query.
+        self.assertEqual(len(ledger.history()), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

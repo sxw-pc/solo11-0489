@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from functools import wraps
-from threading import RLock
+from threading import Lock
 from typing import Mapping
 
 
@@ -12,6 +12,22 @@ class RequestRejected(ValueError):
     def __init__(self, *reasons: str):
         self.reasons = reasons
         super().__init__(", ".join(reasons))
+
+
+@dataclass
+class CommitOrder:
+    """Exclusive commit lock shared with the connected treatment works.
+
+    A plain (non-reentrant) lock models the single commit position: only the
+    holder may append an event, and a second writer blocks until it is
+    released. ``watermark`` is the timestamp of the last successful event.
+    Every mutation on the ledger or on the works acquires ``lock`` and may only
+    commit at ``at >= watermark``, so successful writes across both ledgers form
+    one time-non-decreasing sequence.
+    """
+
+    lock: Lock
+    watermark: int
 
 
 @dataclass(frozen=True)
@@ -71,7 +87,9 @@ class FacilityLedger:
         self._limit = _integer(discharge_limit, "discharge_limit")
         self._sample_max_age = _integer(sample_max_age_seconds, "sample_max_age_seconds")
         self._origin = _integer(period_origin, "period_origin")
-        self._last_at = self._origin
+        # -1 marks "no committed event yet"; the period_origin floor is still
+        # enforced separately inside _check_time.
+        self._order = CommitOrder(Lock(), -1)
         self._ponds = {}
         for name, capacity in capacities.items():
             if not isinstance(name, str) or not name.strip():
@@ -79,16 +97,29 @@ class FacilityLedger:
             self._ponds[name] = _Pond(_integer(capacity, "capacity"))
         self._history: list[Event] = []
         self._periods: dict[int, PeriodTotals] = {}
-        self._lock = RLock()
+
+    @property
+    def _lock(self) -> Lock:
+        return self._order.lock
+
+    @property
+    def commit_order(self) -> CommitOrder:
+        """The shared lock and watermark; the works join this same order."""
+        return self._order
+
+    @property
+    def last_event_at(self) -> int:
+        """Timestamp of the last successful event, without scanning the history."""
+        return self._order.watermark
 
     def _check_time(self, at: int) -> None:
         _integer(at, "at", self._origin)
-        if at < self._last_at:
+        if at < self._order.watermark:
             raise RequestRejected("out_of_order")
 
     def _append(self, event: Event) -> Event:
         self._history.append(event)
-        self._last_at = event.at
+        self._order.watermark = event.at
         return event
 
     @_locked
@@ -101,6 +132,9 @@ class FacilityLedger:
 
     @_locked
     def period_totals(self, at: int) -> PeriodTotals:
+        return self._period_totals(at)
+
+    def _period_totals(self, at: int) -> PeriodTotals:
         _integer(at, "at", self._origin)
         start = at - (at - self._origin) % self._period_seconds
         return self._periods.get(
@@ -109,13 +143,16 @@ class FacilityLedger:
 
     @_locked
     def inflow(self, pond: str, liters: int, *, at: int) -> Event:
+        return self._inflow(pond, liters, at=at)
+
+    def _inflow(self, pond: str, liters: int, *, at: int) -> Event:
         self._check_time(at)
         _integer(liters, "liters", 1)
         pool = self._ponds[pond]
         stored = min(liters, pool.capacity - pool.volume)
         overflow = liters - stored
         if overflow:
-            totals = self.period_totals(at)
+            totals = self._period_totals(at)
             self._periods[totals.start] = PeriodTotals(
                 totals.start, totals.end, totals.controlled,
                 totals.overflow + overflow, totals.remaining,
@@ -126,6 +163,9 @@ class FacilityLedger:
 
     @_locked
     def transfer(self, source: str, destination: str, liters: int, *, at: int) -> Event:
+        return self._transfer(source, destination, liters, at=at)
+
+    def _transfer(self, source: str, destination: str, liters: int, *, at: int) -> Event:
         self._check_time(at)
         _integer(liters, "liters", 1)
         if source == destination:
@@ -146,6 +186,9 @@ class FacilityLedger:
 
     @_locked
     def record_sample(self, pond: str, *, passed: bool, at: int) -> Event:
+        return self._record_sample(pond, passed=passed, at=at)
+
+    def _record_sample(self, pond: str, *, passed: bool, at: int) -> Event:
         self._check_time(at)
         if type(passed) is not bool:
             raise ValueError("passed must be a boolean")
@@ -156,10 +199,13 @@ class FacilityLedger:
 
     @_locked
     def discharge(self, pond: str, liters: int, *, at: int) -> Event:
+        return self._discharge(pond, liters, at=at)
+
+    def _discharge(self, pond: str, liters: int, *, at: int) -> Event:
         self._check_time(at)
         _integer(liters, "liters", 1)
         pool = self._ponds[pond]
-        totals = self.period_totals(at)
+        totals = self._period_totals(at)
         reasons = []
         if pool.sample is None:
             reasons.append("sample_required")
@@ -183,6 +229,9 @@ class FacilityLedger:
 
     @_locked
     def withdraw_for_treatment(self, pond: str, liters: int, *, at: int) -> Event:
+        return self._withdraw_for_treatment(pond, liters, at=at)
+
+    def _withdraw_for_treatment(self, pond: str, liters: int, *, at: int) -> Event:
         """Move raw water into a treatment work order, without an outfall release."""
         self._check_time(at)
         _integer(liters, "liters", 1)
@@ -195,6 +244,10 @@ class FacilityLedger:
     @_locked
     def water_totals(self) -> dict[str, int]:
         """A coherent raw-water accounting snapshot, including outfalls and overflow."""
+        return self._water_totals()
+
+    def _water_totals(self) -> dict[str, int]:
+        """Lock-free variant for callers (the works) already holding commit_order."""
         return {
             "inflow": sum(e.liters for e in self._history if e.kind == "inflow"),
             "raw_storage": sum(p.volume for p in self._ponds.values()),
