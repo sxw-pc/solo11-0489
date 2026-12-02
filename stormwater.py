@@ -100,6 +100,10 @@ class FacilityLedger:
         return self._ponds[pond].volume
 
     @_locked
+    def capacity(self, pond: str) -> int:
+        return self._ponds[pond].capacity
+
+    @_locked
     def period_totals(self, at: int) -> PeriodTotals:
         _integer(at, "at", self._origin)
         start = at - (at - self._origin) % self._period_seconds

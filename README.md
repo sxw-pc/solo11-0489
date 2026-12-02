@@ -58,4 +58,37 @@ works.ship_water("shipment-1", "allocation-1", 40, at=106)
 assert works.water_balance()["difference"] == 0
 ```
 
-独立完整班次演示为 `python3 -B -m rainworks.demo`，使用演示内自行建立的原水池；它展示进水、处理、部分交付、产品扣留、客户退水、消耗调查及再处理。全套验证为 `python3 -B -m unittest -v`，包括原台账回归及 `test_rainworks.py` 的现场隔离、同秒化验、部分交付、追缴、退水、并发承诺和水量守恒用例。
+## 雨区预报防溢承诺
+
+`StormwaterWorks.commit_rain_protection` 把雨区预报、允许取水的班次与既有两本账（`FacilityLedger` 池容/来水/溢流、`AssetBook` 滤机占用/滤料寿命）连起来。值班员提交若干**互斥**的整升预报分支（`RainForecast` 含若干 `RainInflow(at, pond, liters)`）、雨区报定时刻 `zone_at` 和班次列表（`RainShift(id, train_id, start, end, ponds, max_liters)`）。
+
+确认时系统对所有分支做穷尽排班证明：每个分支的每笔来水都必须在当时池容内**全部蓄下、溢流为零**；同一秒取水与来水按“先记来水”的保守顺序判定；班次按半开区间 `[start, end)` 检查同机重叠；每个班次只开一张工单、只从一座接通池取水；滤料消耗按当前 `used_liters` 加计划用量核对，不跨班次重复花用。`start < zone_at` 的班次是报定前决策，其“是否开机、从哪池取多少”在所有尚未排除的分支中必须完全相同；报定后的班次可按实际分支接续。找不到这样的共同决定时提交抛 `OperationRejected("rain_forecast_unprotectable", ...)`，且不产生承诺、动作、取水或滤料变化。
+
+站内默认安排是**尽量延后**：只要报定后班次能覆盖各分支，报定前不预设任何取水；报定后按班次提交顺序选择最早可用的滤机班次和最小够用升数。也可把 `plan_rain_protection` 的结果或手工构造的 `RainPlan` 通过 `plan=` 传入，提交时会按实时台账重新验证（例如“第 2 秒先从 A 取 6 升、报定 B 后第 6 秒用 Y 腾 B”的提前安排）。
+
+承诺成立后不移动任何水。`works.register_rain_zone("B", at=4)` 登记实际雨区分支；报定前已通过普通 `begin_treatment` 开出的真实工单（取水、滤料、工单身份）原样保留，报定只锁定剩余班次。此后普通 `begin_treatment` 与 `begin_reprocessing` 在扣原水/退水**之前**都会核对本次开工对已确认班次的占用与滤料预留：会破坏承诺的开工抛 `OperationRejected`（如 `rain_filter_life_reserved`、`rain_shift_time_overlap`、`rain_shift_pond_mismatch`），不先扣水再补回；不占用承诺资源的开工照常办理，滤机寿命已尽的开工仍由原有 `filter_service_required` 规则拒绝。承诺班次仍用原入口派工：`begin_treatment` 的 `(train_id, at)` 与计划班次精确匹配并自动关联工单，重复用工单 ID 派工由原有 `work_order_exists` 拦截，不会二次取水或扣滤料。
+
+最后正常登记实际来水，再用 `works.verify_rain_commitment(at=10)` 核对：所选分支每笔来水都有对应入流事件且 `stored == liters、overflow == 0`，每个计划班次都有关联的已完工工单和 `treatment_withdrawal` 台账事件。返回 `RainVerification(fulfilled, inflow_checks, usage_checks, reasons)`；兑现后承诺阶段变为 `fulfilled`，可用 `close_rain_commitment(at=...)` 释放唯一承诺槽位。没有活动承诺的处理站，所有既有入口行为不变。`works.rain_commitment()` 返回不可变快照；`commit_rain`、`reserve_rain_capacity`、`confirm_rain_zone`、`check_rain_commitment`、`active_rain_commitment` 是同义别名。
+
+```python
+from rainworks import RainForecast, RainInflow, RainShift
+
+forecasts = [
+    RainForecast("A", (RainInflow(10, "A", 6),)),
+    RainForecast("B", (RainInflow(10, "B", 6),)),
+]
+shifts = [
+    RainShift("X-early", "X", 2, 3, ("A", "B"), 6),
+    RainShift("X-late", "X", 6, 7, ("A", "B"), 6),
+    RainShift("Y-late", "Y", 6, 7, ("A", "B"), 6),
+]
+view = works.commit_rain_protection("rain-commit-1", forecasts, shifts, zone_at=4, at=1)
+works.register_rain_zone("B", at=4)
+works.begin_treatment("rain-B-job", "X", "B", 6, at=6)   # matches the confirmed X-late shift
+works.finish_treatment("rain-B-job", "rain-B-product", 6, at=7)
+ledger.inflow("B", 6, at=10)                              # stored 6, overflow 0
+assert works.verify_rain_commitment(at=10).fulfilled
+assert works.water_balance()["difference"] == 0
+```
+
+独立完整班次演示为 `python3 -B -m rainworks.demo`，使用演示内自行建立的原水池；它展示进水、处理、部分交付、产品扣留、客户退水、消耗调查及再处理。全套验证为 `python3 -B -m unittest -v`，包括原台账回归、`test_rainworks.py` 的现场隔离、同秒化验、部分交付、追缴、退水、并发承诺和水量守恒用例，以及 `test_rain_commitment.py` 覆盖的不可接单提交原子失败、两种排班安排、守卫拒单与退水未处理、报定前真实工单保留、原入口派工与重复派工、同秒先来水规则和承诺兑现核对。
