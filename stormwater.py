@@ -180,3 +180,26 @@ class FacilityLedger:
             totals.overflow, totals.remaining - liters,
         )
         return self._append(Event("discharge", at, pond, liters))
+
+    @_locked
+    def withdraw_for_treatment(self, pond: str, liters: int, *, at: int) -> Event:
+        """Move raw water into a treatment work order, without an outfall release."""
+        self._check_time(at)
+        _integer(liters, "liters", 1)
+        pool = self._ponds[pond]
+        if liters > pool.volume:
+            raise RequestRejected("insufficient_volume")
+        pool.volume -= liters
+        return self._append(Event("treatment_withdrawal", at, pond, liters))
+
+    @_locked
+    def water_totals(self) -> dict[str, int]:
+        """A coherent raw-water accounting snapshot, including outfalls and overflow."""
+        return {
+            "inflow": sum(e.liters for e in self._history if e.kind == "inflow"),
+            "raw_storage": sum(p.volume for p in self._ponds.values()),
+            "controlled_outfall": sum(e.liters for e in self._history if e.kind == "discharge"),
+            "overflow": sum(e.overflow for e in self._history),
+            "treatment_withdrawal": sum(e.liters for e in self._history
+                                        if e.kind == "treatment_withdrawal"),
+        }
