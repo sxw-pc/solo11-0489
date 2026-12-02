@@ -66,6 +66,30 @@ class Recall:
     exposure_reference: str | None = None
 
 
+@dataclass(frozen=True)
+class MovePermission:
+    """One load sheet the site allows to continue from other batches."""
+
+    allocation_id: str
+    batches: tuple[str, ...]
+    pickup_by: int
+
+
+@dataclass(frozen=True)
+class BatchTransfer:
+    allocation_id: str
+    demand_id: str
+    from_batch: str
+    to_batch: str
+    pickup_by: int
+
+
+@dataclass(frozen=True)
+class UrgentAcceptance:
+    allocation: Allocation
+    transfers: tuple[BatchTransfer, ...]
+
+
 class ReuseBook:
     def __init__(self):
         self.demands = {}
@@ -93,8 +117,17 @@ class ReuseBook:
         return demand
 
     def available(self, batch_id, product_liters):
-        return product_liters - sum(a.reserved + a.shipped for a in self.allocations.values()
-                                    if a.batch_id == batch_id)
+        """Product not yet promised or delivered out of this batch.
+
+        Delivered liters stay with the batch they physically left, so a later
+        transfer of an unshipped promise never moves water back into stock.
+        """
+        return product_liters - self.committed(batch_id)
+
+    def committed(self, batch_id):
+        reserved = sum(a.reserved for a in self.allocations.values() if a.batch_id == batch_id)
+        shipped = sum(s.liters for s in self.shipments.values() if s.batch_id == batch_id)
+        return reserved + shipped
 
     def allocate(self, allocation_id, demand_id, batch_id, liters, product_liters):
         name(allocation_id, "allocation_id")
@@ -111,6 +144,131 @@ class ReuseBook:
         allocation = Allocation(allocation_id, demand_id, batch_id, liters)
         self.allocations[allocation_id] = allocation
         return allocation
+
+    def uncovered(self, demand_id):
+        demand = self.open_demand(demand_id)
+        committed = sum(a.reserved+a.shipped for a in self.allocations.values()
+                        if a.demand_id == demand_id)
+        return demand.liters - committed
+
+    def plan_transfers(self, permissions, sizes, eligible, target_batch, target_liters):
+        """Choose whole-load sheet transfers that make room for an urgent commitment.
+
+        ``eligible(allocation, batch_id)`` proves the recorded-and-valid evidence
+        for the expected pickup and raises ``OperationRejected`` when the load
+        cannot continue from that batch. Each movable load keeps its entire
+        unshipped remainder on one batch; a load may take room over from another
+        movable load, which must then cascade onward, because two loads cannot
+        share the same physical liters.
+
+        The station default is fewest changed load sheets, then the widest margin
+        between the recorded sample and the promised pickup, then permission
+        order. Returns ``((allocation, destination), ...)`` for the movable loads
+        that actually change batch, or ``None`` when no whole-load arrangement
+        keeps every affected order deliverable.
+        """
+        by_id = {}
+        for permission in permissions:
+            if permission.allocation_id in by_id:
+                raise OperationRejected("duplicate_move_permission")
+            if permission.allocation_id not in self.allocations:
+                raise OperationRejected("unknown_movable_allocation")
+            by_id[permission.allocation_id] = permission
+        order = [permission.allocation_id for permission in permissions]
+        allocations = [self.allocations[aid] for aid in order]
+        allocations = [allocation for allocation in allocations if allocation.reserved > 0]
+        order = [allocation.id for allocation in allocations]
+        original = {allocation.id: allocation.batch_id for allocation in allocations}
+        batches = {allocation.batch_id: sizes[allocation.batch_id]
+                   for allocation in allocations}
+        for permission in permissions:
+            for batch in permission.batches:
+                batches.setdefault(batch, sizes[batch])
+        batches.setdefault(target_batch, sizes[target_batch])
+        fixed = {}
+        for batch in batches:
+            leaving = sum(allocation.reserved for allocation in allocations
+                          if allocation.batch_id == batch)
+            fixed[batch] = batches[batch] - self.committed(batch) + leaving
+
+        samples = {}
+
+        def sample_for(allocation, batch):
+            key = (allocation.id, batch)
+            if key not in samples:
+                try:
+                    samples[key] = eligible(allocation, batch)
+                except OperationRejected:
+                    samples[key] = None
+            return samples[key]
+
+        options = {}
+        for allocation in allocations:
+            choices = []
+            for batch in [allocation.batch_id, *by_id[allocation.id].batches]:
+                if batch in choices or batch not in fixed:
+                    continue
+                if sample_for(allocation, batch) is not None:
+                    choices.append(batch)
+            options[allocation.id] = choices
+
+        plans = []
+        assignment = {}
+        used = {batch: 0 for batch in batches}
+
+        def search(k):
+            if k == len(allocations):
+                if used.get(target_batch, 0) + target_liters > fixed.get(target_batch, 0):
+                    return
+                moves = tuple((allocation, assignment[allocation.id]) for allocation in allocations
+                              if assignment[allocation.id] != original[allocation.id])
+                worst_age = max((by_id[allocation.id].pickup_by
+                                 - sample_for(allocation, assignment[allocation.id]).at
+                                 for allocation, _ in moves), default=0)
+                signature = tuple(assignment[allocation.id] for allocation in allocations)
+                plans.append((len(moves), worst_age, signature, moves))
+                return
+            allocation = allocations[k]
+            for batch in options[allocation.id]:
+                if used[batch] + allocation.reserved > fixed[batch]:
+                    continue
+                used[batch] += allocation.reserved
+                assignment[allocation.id] = batch
+                search(k + 1)
+                used[batch] -= allocation.reserved
+            assignment.pop(allocation.id, None)
+
+        search(0)
+        if not plans:
+            return None
+        plans.sort(key=lambda plan: plan[:3])
+        return plans[0][3]
+
+    def accept_urgent(self, allocation_id, demand_id, batch_id, permissions, sizes, eligible):
+        name(allocation_id, "allocation_id")
+        demand = self.open_demand(demand_id)
+        needs = self.uncovered(demand_id)
+        if needs <= 0:
+            raise OperationRejected("demand_already_covered")
+        if allocation_id in self.allocations:
+            raise OperationRejected("allocation_exists")
+        if any(self.allocations[p.allocation_id].demand_id == demand_id for p in permissions):
+            raise OperationRejected("urgent_load_is_not_movable")
+        plan = self.plan_transfers(permissions, sizes, eligible, batch_id, needs)
+        if plan is None:
+            raise OperationRejected("no_viable_transfer_plan")
+        by_id = {p.allocation_id: p for p in permissions}
+        transfers = tuple(BatchTransfer(allocation.id, allocation.demand_id,
+                                        self.allocations[allocation.id].batch_id, target,
+                                        by_id[allocation.id].pickup_by)
+                          for allocation, target in plan)
+        for allocation, target in plan:
+            current = self.allocations[allocation.id]
+            self.allocations[allocation.id] = replace(current, batch_id=target)
+        allocation = Allocation(allocation_id, demand_id, batch_id, needs)
+        self.allocations[allocation_id] = allocation
+        return UrgentAcceptance(allocation, transfers)
+
 
     def ship(self, shipment_id, allocation_id, liters, at, sample_id):
         name(shipment_id, "shipment_id")

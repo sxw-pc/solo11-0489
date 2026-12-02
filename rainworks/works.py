@@ -8,7 +8,7 @@ from threading import RLock
 from .assets import AssetBook
 from .errors import OperationRejected, moment, positive
 from .quality import QualityBook
-from .reuse import ReuseBook
+from .reuse import MovePermission, ReuseBook
 from .treatment import TreatmentBook
 
 
@@ -136,6 +136,43 @@ class StormwaterWorks:
         demand = self._reuse.open_demand(demand_id)
         self._quality.check(batch_id, demand.purpose, at)
         return self._reuse.allocate(allocation_id, demand_id, batch_id, liters, batch.liters)
+
+    @action
+    def accept_urgent_water(self, allocation_id, demand_id, batch_id, move_plan, *, at):
+        """Reserve a whole urgent order on a batch by moving other load sheets.
+
+        ``move_plan`` names the load sheets the site allows to change batch, the
+        batches each may continue from, and each expected pickup moment. Recorded
+        inspections only are used to plan; later real dispatch re-checks quality
+        as usual. If no whole-load arrangement keeps every affected order
+        deliverable, nothing changes.
+        """
+        self._treatment.batches[batch_id]
+        demand = self._reuse.open_demand(demand_id)
+        self._quality.check(batch_id, demand.purpose, at)
+        permissions = tuple(self._permission(entry, at) for entry in move_plan)
+
+        def eligible(allocation, target):
+            owner = self._reuse.demands[allocation.demand_id]
+            permission = next(p for p in permissions if p.allocation_id == allocation.id)
+            return self._quality.check_recorded(target, owner.purpose, at, permission.pickup_by)
+
+        sizes = {batch_id: batch.liters for batch_id, batch in self._treatment.batches.items()}
+        return self._reuse.accept_urgent(allocation_id, demand_id, batch_id,
+                                          permissions, sizes, eligible)
+
+    def _permission(self, entry, at):
+        allocation_id, batches, pickup_by = entry
+        moment(pickup_by)
+        allocation = self._reuse.allocations[allocation_id]
+        owner = self._reuse.demands[allocation.demand_id]
+        if pickup_by < at:
+            raise OperationRejected("pickup_before_acceptance")
+        if pickup_by > owner.due_at:
+            raise OperationRejected("pickup_after_deadline")
+        for batch_id in batches:
+            self._treatment.batches[batch_id]
+        return MovePermission(allocation_id, tuple(batches), pickup_by)
 
     @action
     def ship_water(self, shipment_id, allocation_id, liters, *, at):

@@ -67,6 +67,34 @@ class QualityBook:
             raise OperationRejected("quality_not_suitable")
         return sample
 
+    def latest_recorded(self, batch_id, accepted_at):
+        """The newest result already on file when a future commitment is accepted."""
+        candidates = [x for x in self.analyses.values()
+                      if x.batch_id == batch_id and x.at <= accepted_at]
+        return max(candidates, key=lambda sample: (sample.at, sample.sequence)) if candidates else None
+
+    def check_recorded(self, batch_id, purpose, accepted_at, valid_at):
+        """Check a future pickup using only results registered at acceptance.
+
+        A sample recorded after acceptance cannot be assumed, so a planned delivery
+        is only accepted when the evidence already on file will still be valid and
+        suitable at the expected pickup moment.
+        """
+        if purpose not in LIMITS:
+            raise ValueError("unknown reuse purpose")
+        if valid_at < accepted_at:
+            raise ValueError("valid_at cannot precede acceptance")
+        if batch_id in self.holds:
+            raise OperationRejected("product_held")
+        sample = self.latest_recorded(batch_id, accepted_at)
+        if sample is None:
+            raise OperationRejected("product_sample_required")
+        if valid_at - sample.at > self.max_age:
+            raise OperationRejected("product_sample_expired")
+        if not sample.permits(purpose):
+            raise OperationRejected("quality_not_suitable")
+        return sample
+
     def hold(self, batch_id, at, reason):
         name(reason, "reason")
         self._sequence += 1

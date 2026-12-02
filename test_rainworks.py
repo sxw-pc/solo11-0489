@@ -205,6 +205,134 @@ class RainworksTests(unittest.TestCase):
         self.assertEqual(result["balance"]["difference"], 0)
         self.assertEqual(result["recall"]["closed_at"], 10)
 
+    def urgent_site(self, *, split_c=False, d_liters=6, keep_c=False):
+        """A makes 8 L (2 already shipped to jia); B is fully held by yi."""
+        raw = FacilityLedger({"north": 200}, period_seconds=100,
+                             discharge_limit=10, sample_max_age_seconds=100)
+        raw.inflow("north", 100, at=0)
+        works = StormwaterWorks(raw, quality_max_age_seconds=10)
+        works.register_train("T", 200, 1000, at=0)
+        sizes = {"A": 8, "B": 6, "D": d_liters}
+        sizes.update({"C1": 3, "C2": 3} if split_c else {"C": 6})
+        for batch, liters in sizes.items():
+            works.begin_treatment("job-" + batch, "T", "north", liters, at=1)
+            works.finish_treatment("job-" + batch, batch, liters, at=1)
+        for batch in ("C1", "C2") if split_c else ("C",):
+            works.record_quality("s-" + batch, batch, 15, 80, at=2)
+        works.record_quality("s-A", "A", 3, 5, at=8)
+        works.record_quality("s-B", "B", 15, 80, at=8)
+        works.record_quality("s-D", "D", 15, 80, at=8)
+        works.request_water("d-jia", "jia", "irrigation", 8, 15, at=8)
+        works.allocate_water("a-jia", "d-jia", "A", 8, at=8)
+        works.ship_water("old-jia", "a-jia", 2, at=9)
+        works.request_water("d-yi", "yi", "irrigation", 6, 15, at=9)
+        works.allocate_water("a-yi", "d-yi", "B", 6, at=9)
+        if keep_c:
+            works.request_water("d-keep", "keep", "irrigation", 6, 15, at=9)
+            works.allocate_water("a-keep", "d-keep", "C", 6, at=9)
+        works.request_water("urgent", "plant", "process", 6, 15, at=9)
+        return works
+
+    @staticmethod
+    def urgent_plan(*, split_c=False):
+        jia = ["B", "C1", "C2"] if split_c else ["B", "C"]
+        return (("a-jia", tuple(jia), 12), ("a-yi", ("D",), 12))
+
+    def test_urgent_order_prefers_one_sheet_and_meets_expected_pickup(self):
+        works = self.urgent_site()
+        handed = works.accept_urgent_water("a-urgent", "urgent", "A",
+                                           self.urgent_plan(), at=10)
+        self.assertEqual([(t.allocation_id, t.from_batch, t.to_batch)
+                          for t in handed.transfers], [("a-jia", "A", "C")])
+        self.assertEqual(works.demand("urgent", at=10)["reserved"], 6)
+        self.assertEqual(works._reuse.allocations["a-yi"].batch_id, "B")
+
+        # The whole unshipped remainder continues on one batch, with that batch's
+        # recorded result, while the old paperwork keeps its actual batch/sample.
+        picked = works.ship_water("new-jia", "a-jia", 6, at=12)
+        self.assertEqual((picked.batch_id, picked.sample_id), ("C", "s-C"))
+        self.assertEqual((works.shipment("old-jia").batch_id,
+                          works.shipment("old-jia").sample_id), ("A", "s-A"))
+        self.assertEqual(works.demand("d-jia", at=12)["uncovered"], 0)
+        self.assertEqual(works.water_balance()["difference"], 0)
+
+    def test_one_late_minute_blocks_the_short_plan_but_not_the_cascaded_plan(self):
+        direct = self.urgent_site()
+        direct.accept_urgent_water("a-urgent", "urgent", "A", self.urgent_plan(), at=10)
+        self.assert_blocked("product_sample_expired", direct.ship_water,
+                            "late", "a-jia", 6, at=13)
+
+        cascaded = self.urgent_site(split_c=True)
+        handed = cascaded.accept_urgent_water("a-urgent", "urgent", "A",
+                                              self.urgent_plan(split_c=True), at=10)
+        self.assertEqual([(t.allocation_id, t.from_batch, t.to_batch)
+                          for t in handed.transfers],
+                         [("a-jia", "A", "B"), ("a-yi", "B", "D")])
+        # B's sample was filed at 8 s, so a 13 s pickup still has evidence.
+        picked = cascaded.ship_water("late", "a-jia", 6, at=13)
+        self.assertEqual((picked.batch_id, picked.sample_id), ("B", "s-B"))
+
+    def test_split_replacement_cannot_be_pieced_together(self):
+        works = self.urgent_site(split_c=True)
+        works.accept_urgent_water("a-urgent", "urgent", "A",
+                                  self.urgent_plan(split_c=True), at=10)
+        # Neither 3 L batch alone can take jia's 6 L remainder; the only viable
+        # plan routes jia through B while yi cascades to D.
+        self.assertEqual(works._reuse.allocations["a-jia"].batch_id, "B")
+        self.assertEqual(works._reuse.allocations["a-yi"].batch_id, "D")
+
+    def test_urgent_order_is_all_or_nothing_and_leaves_old_paperwork_usable(self):
+        works = self.urgent_site(split_c=True, d_liters=5)
+        before = dict(works._reuse.allocations)
+        history = works.history()
+        balance = works.water_balance()
+        self.assert_blocked("no_viable_transfer_plan", works.accept_urgent_water,
+                            "a-urgent", "urgent", "A", self.urgent_plan(split_c=True), at=10)
+        self.assertEqual(before, works._reuse.allocations)
+        self.assertEqual(history, works.history())
+        self.assertEqual(balance, works.water_balance())
+        self.assertEqual(works.demand("urgent", at=10)["uncovered"], 6)
+        kept = works.ship_water("old-rest", "a-jia", 6, at=12)
+        self.assertEqual(kept.batch_id, "A")
+
+    def test_unauthorised_sheet_is_never_moved_and_ordinary_allocations_cannot_take_it(self):
+        works = self.urgent_site(keep_c=True)
+        handed = works.accept_urgent_water("a-urgent", "urgent", "A",
+                                           self.urgent_plan(), at=10)
+        # C is held by a sheet outside the permission list, so the plan routes
+        # jia through B and leaves that load sheet exactly where it was.
+        self.assertEqual(works._reuse.allocations["a-keep"].batch_id, "C")
+        self.assertEqual([(t.allocation_id, t.to_batch) for t in handed.transfers],
+                         [("a-jia", "B"), ("a-yi", "D")])
+        works.request_water("late-order", "other", "irrigation", 1, 15, at=10)
+        self.assert_blocked("product_already_committed", works.allocate_water,
+                            "steal", "late-order", "C", 1, at=10)
+
+        works = self.urgent_site()
+        works.accept_urgent_water("a-urgent", "urgent", "A", self.urgent_plan(), at=10)
+        works.request_water("late-order", "other", "irrigation", 1, 15, at=10)
+        for batch in ("A", "C"):
+            self.assert_blocked("product_already_committed", works.allocate_water,
+                                "steal-" + batch, "late-order", batch, 1, at=10)
+
+    def test_holds_recall_the_physical_batch_and_never_double_charge_stock(self):
+        works = self.urgent_site()
+        works.accept_urgent_water("a-urgent", "urgent", "A", self.urgent_plan(), at=10)
+        works.ship_water("new-jia", "a-jia", 6, at=12)
+        before = works.water_balance()
+        works.hold_product("A", "seal check", at=13)
+        self.assertIsNone(works.recall("old-jia").closed_at)
+        self.assertNotIn("new-jia", works._reuse.recalls)
+        self.assertEqual(works.water_balance(), before)
+        works.hold_product("C", "seal check", at=14)
+        self.assertIsNone(works.recall("new-jia").closed_at)
+        balance = works.water_balance()
+        self.assertEqual(balance["difference"], 0)
+        self.assertEqual(balance["customer_custody"], 8)
+        self.assertEqual(balance["product_storage"], 18)
+        self.assertEqual(works.product("A", at=14)["available_liters"], 0)
+        self.assertEqual(works.product("C", at=14)["available_liters"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
