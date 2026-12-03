@@ -39,6 +39,7 @@ class Shipment:
     liters: int
     at: int
     sample_id: str
+    basis: str = "direct"
     returned: int = 0
     consumed: int = 0
 
@@ -73,6 +74,7 @@ class ReuseBook:
         self.shipments = {}
         self.returns = {}
         self.recalls = {}
+        self.diverted = {}
 
     def request(self, demand_id, customer, purpose, liters, due_at):
         name(demand_id, "demand_id")
@@ -93,8 +95,17 @@ class ReuseBook:
         return demand
 
     def available(self, batch_id, product_liters):
-        return product_liters - sum(a.reserved + a.shipped for a in self.allocations.values()
-                                    if a.batch_id == batch_id)
+        return product_liters - self.diverted.get(batch_id, 0) - \
+            sum(a.reserved + a.shipped for a in self.allocations.values()
+                if a.batch_id == batch_id)
+
+    def divert(self, batch_id, liters, product_liters):
+        """Reserve uncommitted product liters for a blend, inside an atomic action."""
+        positive(liters, "liters")
+        if liters > self.available(batch_id, product_liters):
+            raise OperationRejected("uncommitted_volume_exceeded")
+        self.diverted[batch_id] = self.diverted.get(batch_id, 0) + liters
+        return self.diverted[batch_id]
 
     def allocate(self, allocation_id, demand_id, batch_id, liters, product_liters):
         name(allocation_id, "allocation_id")
@@ -112,7 +123,7 @@ class ReuseBook:
         self.allocations[allocation_id] = allocation
         return allocation
 
-    def ship(self, shipment_id, allocation_id, liters, at, sample_id):
+    def ship(self, shipment_id, allocation_id, liters, at, sample_id, basis="direct"):
         name(shipment_id, "shipment_id")
         positive(liters, "liters")
         if shipment_id in self.shipments:
@@ -122,7 +133,7 @@ class ReuseBook:
         if liters > allocation.reserved:
             raise OperationRejected("unreserved_delivery")
         shipment = Shipment(shipment_id, allocation_id, demand.id, allocation.batch_id,
-                            demand.customer, liters, at, sample_id)
+                            demand.customer, liters, at, sample_id, basis)
         self.allocations[allocation_id] = replace(allocation, shipped=allocation.shipped+liters)
         self.shipments[shipment_id] = shipment
         return shipment

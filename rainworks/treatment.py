@@ -21,9 +21,10 @@ class WorkOrder:
 @dataclass(frozen=True)
 class ProductBatch:
     id: str
-    work_order: str
+    work_order: str | None
     liters: int
     produced_at: int
+    kind: str = "treatment"
 
 
 class TreatmentBook:
@@ -77,6 +78,16 @@ class TreatmentBook:
                         waste_liters=order.raw_liters)
         self.orders[job_id] = order
         return order
+
+    def register_blend(self, batch_id, liters, at):
+        """Register a blended product batch created without a treatment work order."""
+        name(batch_id, "batch_id")
+        positive(liters, "liters")
+        if batch_id in self.batches:
+            raise OperationRejected("batch_exists")
+        batch = ProductBatch(batch_id, None, liters, at, kind="blend")
+        self.batches[batch_id] = batch
+        return batch
 
     def totals(self):
         return {
